@@ -2,7 +2,9 @@
 
 #include "canvas.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <poll.h>
 #include <string>
 #include <unistd.h>
 
@@ -64,7 +66,11 @@ public:
                 }
 
                 out_.append(next.utf8, next.len);
-                cur_x += next.width;
+                // Terminals disagree about the width of some characters: after anything but
+                // ASCII and box lines, place the cursor explicitly again.
+                auto b0 = static_cast<uint8_t>(next.utf8[0]), b1 = static_cast<uint8_t>(next.utf8[1]);
+                bool box = next.len == 3 && b0 == 0xE2 && (b1 == 0x94 || b1 == 0x95);
+                cur_x = (next.len == 1 || box) ? cur_x + 1 : -1;
             }
         }
 
@@ -76,7 +82,13 @@ public:
         size_t rem = out_.size();
         while (rem > 0) {
             ssize_t n = ::write(STDOUT_FILENO, p, rem);
-            if (n <= 0) break;
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd pfd{STDOUT_FILENO, POLLOUT, 0};
+                ::poll(&pfd, 1, 1000);
+                continue;
+            }
+            if (n <= 0) { force_full_ = true; break; }
             p += n;
             rem -= static_cast<size_t>(n);
         }

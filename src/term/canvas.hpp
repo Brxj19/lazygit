@@ -1,8 +1,11 @@
 #pragma once
 
+#include "term/utf8.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -80,7 +83,7 @@ public:
     void resize(int w, int h) {
         w_ = std::max(0, w);
         h_ = std::max(0, h);
-        cells_.assign(static_cast<size_t>(w_ * h_), Cell{});
+        cells_.assign(static_cast<size_t>(w_) * static_cast<size_t>(h_), Cell{});
         clip_ = {0, 0, w_, h_};
     }
 
@@ -109,7 +112,12 @@ public:
         int y0 = std::max(r.y, clip_.y);
         int x1 = std::min(r.x + r.w, clip_.x + clip_.w);
         int y1 = std::min(r.y + r.h, clip_.y + clip_.h);
+        if (x0 >= x1) return;
         for (int y = y0; y < y1; ++y) {
+            if (bg.a == 255) {
+                split_wide(x0, y);
+                split_wide(x1 - 1, y);
+            }
             for (int x = x0; x < x1; ++x) {
                 Cell& c = at(x, y);
                 if (bg.a == 255) {
@@ -161,52 +169,65 @@ public:
         }
     }
 
+    // Draws one character
     void draw_glyph(int x, int y, std::string_view utf8_char, Rgba fg,
                     uint16_t style = StyleNone, Rgba bg = {0, 0, 0, 0}) {
-        if (!clip_.contains(x, y) || utf8_char.empty()) return;
-        Cell& c = at(x, y);
-        uint8_t n = static_cast<uint8_t>(std::min<size_t>(utf8_char.size(), sizeof(c.utf8)));
-        std::memcpy(c.utf8, utf8_char.data(), n);
-        c.len = n;
-        c.width = 1;
-        if (bg.a > 0) c.bg = Rgba::blend(c.bg, bg);
-        c.fg = Rgba::blend(c.bg, fg);
-        c.style = style;
+        size_t i = 0;
+        if (!utf8_char.empty()) draw_next(x, y, utf8_char, i, clip_.right(), fg, style, bg);
+    }
+
+    // Draws the character at text[i], advances i, and returns the new x. Handles tabs, wide
+    // and combining characters; invalid bytes become U+FFFD and control characters vanish.
+    int draw_next(int x, int y, std::string_view text, size_t& i, int max_x, Rgba fg,
+                  uint16_t style = StyleNone, Rgba bg = {0, 0, 0, 0}) {
+        DecodedChar d = decode_utf8(text, i);
+        std::string_view bytes = d.valid ? text.substr(i, d.len) : std::string_view("\xEF\xBF\xBD");
+        i += d.len;
+        if (d.cp == '\t') {
+            for (int sp = 0; sp < kTabWidth && x < max_x; ++sp, ++x) put(x, y, " ", 1, fg, style, bg);
+            return x;
+        }
+        int w = char_width(d.cp);
+        if (w == 0) {
+            // Combining marks join the character before them (format characters are dropped)
+            bool mark = d.cp >= 0x300 && !(d.cp >= 0x200B && d.cp <= 0x206F) &&
+                        !(d.cp >= 0xFE00 && d.cp <= 0xFE0F) && d.cp != 0xFEFF && d.cp < 0xE0000;
+            if (mark && clip_.contains(x - 1, y)) {
+                Cell* c = &at(x - 1, y);
+                if (c->width == 0 && clip_.contains(x - 2, y)) c = &at(x - 2, y);
+                if (c->len + bytes.size() <= sizeof(c->utf8)) {
+                    std::memcpy(c->utf8 + c->len, bytes.data(), bytes.size());
+                    c->len = static_cast<uint8_t>(c->len + bytes.size());
+                }
+            }
+            return x;
+        }
+        if (x + w > max_x) { // Half of a wide character does not fit
+            if (x < max_x) put(x, y, " ", 1, fg, style, bg);
+            return max_x;
+        }
+        put(x, y, bytes, w, fg, style, bg);
+        return x + w;
     }
 
     // Draws UTF-8 text left-to-right, truncating cleanly at clip boundary.
     // Returns final x cursor position.
     int draw_text(int x, int y, std::string_view text, Rgba fg,
                   uint16_t style = StyleNone, Rgba bg = {0, 0, 0, 0}) {
-        if (y < clip_.y || y >= clip_.bottom()) return x;
         size_t i = 0;
-        while (i < text.size() && x < clip_.right()) {
-            uint8_t b = static_cast<uint8_t>(text[i]);
-            uint8_t clen = 1;
-            if (b >= 0xF0)      clen = 4;
-            else if (b >= 0xE0) clen = 3;
-            else if (b >= 0xC0) clen = 2;
-            if (i + clen > text.size()) break;
-
-            if (text[i] == '\t') {
-                for (int sp = 0; sp < 4 && x < clip_.right(); ++sp, ++x) {
-                    if (x >= clip_.x) draw_glyph(x, y, " ", fg, style, bg);
-                }
-                i += 1;
-                continue;
-            }
-            if (b < 0x20) {
-                i += 1;
-                continue;
-            }
-
-            if (x >= clip_.x) {
-                draw_glyph(x, y, text.substr(i, clen), fg, style, bg);
-            }
-            i += clen;
-            ++x;
-        }
+        while (i < text.size() && x < clip_.right()) x = draw_next(x, y, text, i, clip_.right(), fg, style, bg);
         return x;
+    }
+
+    // Draws an editable text field: when the text is too long, its end (with the cursor)
+    // stays visible instead of its beginning.
+    void draw_input(int x, int y, int max_cols, std::string_view text, bool cursor, Rgba fg) {
+        std::string shown;
+        for (char c : text) shown += (c == '\n') ? ' ' : c;
+        if (cursor) shown += "▏";
+        std::string_view v = shown;
+        while (utf8_cols(v) > max_cols && !v.empty()) v.remove_prefix(decode_utf8(v, 0).len);
+        draw_text(x, y, v, fg);
     }
 
     // Draws text truncated with "…" if it exceeds max_cols
@@ -219,14 +240,14 @@ public:
         }
         Rect prev = clip_;
         set_clip({std::max(prev.x, x), prev.y,
-                  std::min(prev.right(), x + std::max(0, max_cols - 1)) - std::max(prev.x, x),
+                  std::max(0, std::min(prev.right(), x + max_cols - 1) - std::max(prev.x, x)),
                   prev.h});
-        int end_x = draw_text(x, y, text, fg, style, bg);
+        draw_text(x, y, text, fg, style, bg);
         clip_ = prev;
         if (max_cols >= 1) {
             draw_glyph(x + max_cols - 1, y, "…", fg, style, bg);
         }
-        return std::min(x + max_cols, end_x + 1);
+        return x + max_cols;
     }
 
     // Draws a pill badge: padded label with elevated background color
@@ -241,13 +262,10 @@ public:
 
     static int utf8_cols(std::string_view text) {
         int cols = 0;
-        size_t i = 0;
-        while (i < text.size()) {
-            uint8_t b = static_cast<uint8_t>(text[i]);
-            uint8_t clen = (b >= 0xF0) ? 4 : (b >= 0xE0) ? 3 : (b >= 0xC0) ? 2 : 1;
-            if (text[i] == '\t') cols += 4;
-            else if (b >= 0x20)  cols += 1;
-            i += clen;
+        for (size_t i = 0; i < text.size();) {
+            DecodedChar d = decode_utf8(text, i);
+            cols += d.cp == '\t' ? kTabWidth : char_width(d.cp);
+            i += d.len;
         }
         return cols;
     }
@@ -256,6 +274,31 @@ public:
     const Cell& at(int x, int y) const { return cells_[static_cast<size_t>(y * w_ + x)]; }
 
 private:
+    // Replaces the other half when one half of a wide character is about to be overwritten
+    void split_wide(int x, int y) {
+        Cell& c = at(x, y);
+        auto blank = [](Cell& o) { o.utf8[0] = ' '; o.len = 1; o.width = 1; };
+        if (c.width == 0 && x > 0) blank(at(x - 1, y));
+        if (c.width == 2 && x + 1 < w_) blank(at(x + 1, y));
+        if (c.width != 1) blank(c);
+    }
+
+    void put(int x, int y, std::string_view bytes, int width, Rgba fg, uint16_t style, Rgba bg) {
+        if (!clip_.contains(x, y) || (width == 2 && !clip_.contains(x + 1, y))) return;
+        for (int k = 0; k < width; ++k) {
+            split_wide(x + k, y);
+            Cell& c = at(x + k, y);
+            if (bg.a > 0) c.bg = Rgba::blend(c.bg, bg);
+            c.fg = Rgba::blend(c.bg, fg);
+            c.style = style;
+        }
+        Cell& c = at(x, y);
+        std::memcpy(c.utf8, bytes.data(), bytes.size());
+        c.len = static_cast<uint8_t>(bytes.size());
+        c.width = static_cast<uint8_t>(width);
+        if (width == 2) at(x + 1, y).width = 0;
+    }
+
     int w_ = 0, h_ = 0;
     Rect clip_{};
     std::vector<Cell> cells_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -99,7 +100,9 @@ public:
                 out.push_back({i, n - i, TokenKind::Comment});
                 break;
             }
-            if (hash_comments && c == '#') {
+            // In shell, "#" only starts a comment at a word start (not in ${#x} or a#b)
+            if (hash_comments && c == '#' &&
+                (lang != Language::Shell || i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t' || line[i - 1] == ';')) {
                 out.push_back({i, n - i, TokenKind::Comment});
                 break;
             }
@@ -109,6 +112,17 @@ public:
                 while (j + 1 < n && !(line[j] == '*' && line[j + 1] == '/')) ++j;
                 j = (j + 1 < n) ? j + 2 : n;
                 out.push_back({i, j - i, TokenKind::Comment});
+                i = j;
+                continue;
+            }
+
+            // Rust lifetimes ('a, 'static) are not strings
+            if (lang == Language::Rust && c == '\'' && i + 1 < n && line[i + 1] != '\\' &&
+                (std::isalpha(static_cast<unsigned char>(line[i + 1])) || line[i + 1] == '_') &&
+                !(i + 2 < n && line[i + 2] == '\'')) {
+                size_t j = i + 2;
+                while (j < n && (std::isalnum(static_cast<unsigned char>(line[j])) || line[j] == '_')) ++j;
+                out.push_back({i, j - i, TokenKind::Type});
                 i = j;
                 continue;
             }
@@ -138,7 +152,9 @@ public:
             if (std::isdigit(static_cast<unsigned char>(c))) {
                 size_t j = i + 1;
                 while (j < n && (std::isalnum(static_cast<unsigned char>(line[j])) ||
-                                 line[j] == '.' || line[j] == '_' || line[j] == '\'')) {
+                                 line[j] == '.' || line[j] == '_' ||
+                                 (lang == Language::Cpp && line[j] == '\'' && j + 1 < n &&
+                                  std::isxdigit(static_cast<unsigned char>(line[j + 1]))))) {
                     ++j;
                 }
                 out.push_back({i, j - i, TokenKind::Number});
@@ -177,9 +193,9 @@ public:
                 continue;
             }
 
-            // Plain run
+            // Plain run. Non-ASCII bytes stay together so no character is ever cut in half.
             size_t j = i + 1;
-            while (j < n && (line[j] == ' ' || line[j] == '\t' || line[j] == '(' ||
+            while (j < n && ((static_cast<unsigned char>(line[j]) & 0x80) || line[j] == ' ' || line[j] == '\t' || line[j] == '(' ||
                              line[j] == ')' || line[j] == '{' || line[j] == '}' ||
                              line[j] == '[' || line[j] == ']' || line[j] == ';' ||
                              line[j] == ',' || line[j] == '.')) {
@@ -293,25 +309,30 @@ struct ByteRange {
 inline std::pair<ByteRange, ByteRange> compute_word_diff(std::string_view old_s, std::string_view new_s) {
     if (old_s.empty() || new_s.empty()) return {{}, {}};
 
-    // Common prefix
-    size_t pref = 0;
-    size_t min_len = std::min(old_s.size(), new_s.size());
-    while (pref < min_len && old_s[pref] == new_s[pref]) ++pref;
-
-    // Snap prefix back to word boundary if inside an identifier
+    // Non-ASCII bytes count as word characters, so a range never cuts through one
     auto is_word = [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || (static_cast<unsigned char>(c) & 0x80);
     };
-    while (pref > 0 && pref < min_len && is_word(old_s[pref - 1]) &&
-           (is_word(old_s[pref]) || is_word(new_s[pref]))) {
-        --pref;
-    }
+    const size_t min_len = std::min(old_s.size(), new_s.size());
 
-    // Common suffix
+    size_t pref = 0;
+    while (pref < min_len && old_s[pref] == new_s[pref]) ++pref;
+    // Move back to the start of a word when the change begins inside one
+    auto inside_word = [&](size_t at) {
+        return at > 0 && is_word(old_s[at - 1]) &&
+               ((at < old_s.size() && is_word(old_s[at])) || (at < new_s.size() && is_word(new_s[at])));
+    };
+    if (pref < old_s.size() || pref < new_s.size())
+        while (inside_word(pref)) --pref;
+
     size_t suff = 0;
-    while (suff < (old_s.size() - pref) && suff < (new_s.size() - pref) &&
-           old_s[old_s.size() - 1 - suff] == new_s[new_s.size() - 1 - suff]) {
-        ++suff;
+    while (suff < min_len - pref && old_s[old_s.size() - 1 - suff] == new_s[new_s.size() - 1 - suff]) ++suff;
+    // Same for the end of the change
+    while (suff > 0) {
+        size_t oe = old_s.size() - suff, ne = new_s.size() - suff;
+        bool cut = is_word(old_s[oe]) && ((oe > pref && is_word(old_s[oe - 1])) || (ne > pref && is_word(new_s[ne - 1])));
+        if (!cut) break;
+        --suff;
     }
 
     size_t common = pref + suff;

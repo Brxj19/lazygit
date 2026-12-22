@@ -2,52 +2,46 @@
 
 #include "diff/highlighter.hpp"
 #include "git/conflict.hpp"
+#include "git/patch.hpp"
+#include "git/process.hpp"
 #include "git/rebase.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
-#include <sstream>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace git {
 
-struct DiffLine {
-    enum class Kind { Context, Add, Del, HunkHeader };
-    Kind kind = Kind::Context;
-    int old_line = 0;
-    int new_line = 0;
-    int hunk_index = -1;
-    int raw_in_hunk = -1; // Index inside Hunk::raw_lines for exact single-line patching
-    std::string text;
-    diff::ByteRange word_hl{};
-};
-
-struct Hunk {
-    std::string header;
-    int old_start = 1;
-    int new_start = 1;
-    int added = 0;
-    int removed = 0;
-    bool staged = false;
-    std::vector<std::string> raw_lines;
-};
-
 struct FileChange {
     std::string path;
-    char status = 'M'; // M, A, D, ?, ! (conflict)
+    std::string old_path; // Set for renames
+    char status = 'M'; // M, A, D, R, T, ?, ! (conflict)
     int additions = 0;
     int deletions = 0;
     bool staged = false;
     bool has_staged = false;
     bool has_unstaged = false;
     bool is_conflicted = false;
+    bool is_submodule = false;
+    bool submodule_commit_changed = false;
+    bool preview_pending = false; // Untracked file whose content is not loaded yet
     ConflictDocument conflict;
     std::vector<Hunk> hunks;
     std::vector<DiffLine> lines;
+
+    bool has_change_lines() const {
+        return std::any_of(lines.begin(), lines.end(), [](const DiffLine& l) { return l.is_change(); });
+    }
 };
 
 struct BranchInfo {
@@ -57,7 +51,7 @@ struct BranchInfo {
 };
 
 struct CommitInfo {
-    std::string hash;
+    std::string hash; // Abbreviated, for display
     std::string author;
     std::string when;
     std::string subject;
@@ -65,11 +59,11 @@ struct CommitInfo {
     int lane = 0;
     bool is_merge = false;
     std::vector<std::string> summary_lines;
+    std::string full_hash = {};
 };
 
 struct CommitDiff {
     std::string hash;
-    std::string stat_summary;
     std::vector<DiffLine> lines;
 };
 
@@ -78,15 +72,48 @@ struct OpResult {
     std::string message;
 };
 
+// What is needed to bring a discarded file back
+struct DiscardRecord {
+    struct State {
+        enum class Kind { Missing, File, Symlink, Other };
+        Kind kind = Kind::Missing;
+        std::string blob; // Object id of the exact bytes (or of the link target)
+        std::filesystem::perms perms = std::filesystem::perms::none;
+        bool same_content(const State& o) const { return kind == o.kind && blob == o.blob; }
+    };
+    std::string path;
+    State before;
+    State after;
+};
+
+enum class InProgress { None, Merge, Rebase, CherryPick, Revert, ApplyMail };
+
+inline const char* in_progress_name(InProgress p) {
+    switch (p) {
+        case InProgress::Merge:      return "merge";
+        case InProgress::Rebase:     return "rebase";
+        case InProgress::CherryPick: return "cherry-pick";
+        case InProgress::Revert:     return "revert";
+        case InProgress::ApplyMail:  return "am";
+        case InProgress::None:       break;
+    }
+    return "";
+}
+
+enum class RemoteOp { Push, Pull, Fetch };
+
 struct RepoSnapshot {
+    std::string error; // Non-empty when the repository could not be read
     std::string repo_name;
     std::string repo_path;
+    std::string git_dir;
+    std::string common_dir;
     std::string branch = "main";
+    bool detached = false;
     int ahead = 0;
     int behind = 0;
     bool is_live_git = false;
-    bool in_merge = false;
-    bool in_rebase = false;
+    InProgress in_progress = InProgress::None;
     std::vector<FileChange> files;
     std::vector<CommitInfo> commits;
     std::vector<BranchInfo> branches;
@@ -94,595 +121,360 @@ struct RepoSnapshot {
 
 class RepoLoader {
 public:
-    static RepoSnapshot load(const std::string& target_dir) {
-        std::string root = trim(run_git(target_dir, "rev-parse --show-toplevel"));
-        if (!root.empty()) {
-            return load_live_repo(root);
+    static constexpr int kHistoryLimit = 300;
+    static constexpr size_t kPreviewBytes = 256 * 1024;
+    static constexpr size_t kMaxPatchLines = 20000;
+
+    static RepoSnapshot load(const std::string& dir, CancelToken* cancel = nullptr) {
+        RepoSnapshot snap{};
+        auto r = Process::run({"git", "-C", dir, "rev-parse", "--show-toplevel"}, with(cancel));
+        std::string root = chomp(r.out);
+        if (!r.ok() || root.empty()) {
+            snap.error = r.err.empty() ? "Not a Git working tree: " + dir : summarize_error(r.err);
+            return snap;
         }
-        return make_demo_repo();
+        load_live_repo(root, snap, cancel);
+        return snap;
     }
 
-    static CommitDiff load_commit_diff(const std::string& root, const std::string& hash) {
+    static CommitDiff load_commit_diff(const std::string& root, const std::string& hash,
+                                       CancelToken* cancel = nullptr) {
         CommitDiff cd{};
         cd.hash = hash;
-        if (root.empty()) return cd;
-
-        cd.stat_summary = trim(run_git(root, "show --stat --format= " + shell_quote(hash)));
-        std::string patch = run_git(root, "show --patch --format= " + shell_quote(hash));
-        FileChange dummy{};
-        parse_unified_diff(patch, dummy, false);
-        cd.lines = std::move(dummy.lines);
-        if (cd.lines.size() > 600) cd.lines.resize(600);
+        // Merge commits are shown against their first parent
+        std::vector<std::string> args = {"show", "-m", "--first-parent", "--format="};
+        append(args, diff_flags());
+        args.push_back(hash);
+        args.push_back("--");
+        auto files = parse_patch(read(root, args, cancel).out, false);
+        for (auto& f : files) {
+            cd.lines.push_back({DiffLine::Kind::FileHeader, 0, 0, -1, -1,
+                f.path + "  +" + std::to_string(f.additions) + " -" + std::to_string(f.deletions), {}, {}});
+            for (auto& l : f.lines) cd.lines.push_back(std::move(l));
+            if (cd.lines.size() > kMaxPatchLines) {
+                cd.lines.resize(kMaxPatchLines);
+                cd.lines.push_back({DiffLine::Kind::Info, 0, 0, -1, -1, "Patch too long: the rest is not shown", {}, {}});
+                break;
+            }
+        }
+        if (cd.lines.empty())
+            cd.lines.push_back({DiffLine::Kind::Info, 0, 0, -1, -1, "No file changes in this commit", {}, {}});
         return cd;
     }
 
-    // ─────────────────── Real Git Write Operations ───────────────────
+    // Untracked files are read only when they are looked at
+    static void load_untracked_preview(const std::string& root, FileChange& fc) {
+        using Kind = DiffLine::Kind;
+        fc.preview_pending = false;
+        fc.hunks.clear();
+        fc.lines.clear();
+        fc.additions = 0;
+        auto info = [&](const char* t) { fc.lines.push_back({Kind::Info, 0, 0, -1, -1, t, {}, {}}); };
 
-    static OpResult stage_file(const std::string& root, const std::string& path) {
-        auto [code, out] = run_git_status(root, "add -- " + shell_quote(path));
-        if (code == 0) return {true, "Staged " + path};
-        return {false, "Stage failed: " + first_line(out)};
+        std::string full = root + "/" + fc.path, content;
+        std::error_code ec;
+        auto st = std::filesystem::symlink_status(full, ec);
+        if (std::filesystem::is_directory(st)) { info("Nested Git repository"); return; }
+        if (std::filesystem::is_symlink(st)) { info("Symbolic link"); return; }
+        std::ifstream ifs(full, std::ios::binary);
+        if (!ifs) { info("File cannot be read"); return; }
+        content.resize(kPreviewBytes + 1);
+        ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+        content.resize(static_cast<size_t>(std::max<std::streamsize>(0, ifs.gcount())));
+        bool cut = content.size() > kPreviewBytes;
+        if (content.find('\0') != std::string::npos) { info("Binary file: no text diff"); return; }
+        if (content.empty()) { info("Empty file"); return; }
+
+        auto lang = diff::detect_language(fc.path);
+        auto lines = split_lines_keep_eol(content);
+        if (cut && lines.size() > 1) lines.pop_back(); // Possibly half a line
+        Hunk h{};
+        h.old_start = 0;
+        h.new_file = true;
+        h.header = "@@ new untracked file @@";
+        h.added = fc.additions = static_cast<int>(lines.size());
+        fc.lines.push_back({Kind::HunkHeader, 0, 0, 0, -1, h.header, {}, lang});
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::string t = lines[i];
+            bool eol = !t.empty() && t.back() == '\n';
+            if (eol) t.pop_back();
+            h.raw_lines.push_back({'+', t, eol});
+            if (!t.empty() && t.back() == '\r') t.pop_back();
+            fc.lines.push_back({Kind::Add, 0, static_cast<int>(i) + 1, 0, static_cast<int>(i), std::move(t), {}, lang});
+        }
+        fc.hunks.push_back(std::move(h));
+        if (cut) info("Large file: the rest is not shown");
     }
 
-    static OpResult unstage_file(const std::string& root, const std::string& path) {
-        auto [code, out] = run_git_status(root, "restore --staged -- " + shell_quote(path));
-        if (code != 0) {
-            auto [c2, o2] = run_git_status(root, "rm --cached -q -- " + shell_quote(path));
-            if (c2 == 0) return {true, "Unstaged " + path};
-            return {false, "Unstage failed: " + first_line(o2.empty() ? out : o2)};
-        }
-        return {true, "Unstaged " + path};
+    // ─────────────────── Staging ───────────────────
+
+    static OpResult stage_file(const std::string& root, const FileChange& f) {
+        if (!f.path.empty() && f.path.back() == '/')
+            return {false, "Nested Git repository: add it as a submodule instead"};
+        if (f.is_submodule && !f.submodule_commit_changed)
+            return {false, "Changes are inside the submodule: commit them there first"};
+        std::vector<std::string> args = {"add", "-A", "--", literal(f.path)};
+        if (f.status == 'R' && f.has_unstaged && !f.old_path.empty()) args.push_back(literal(f.old_path));
+        return finish(write(root, args), "Staged " + f.path, "Stage failed: ");
     }
 
-    static OpResult stage_hunk(const std::string& root, const FileChange& file,
-                               int hunk_idx, bool unstage) {
-        if (hunk_idx < 0 || hunk_idx >= static_cast<int>(file.hunks.size())) {
-            return {false, "Invalid hunk index"};
-        }
-        const auto& h = file.hunks[static_cast<size_t>(hunk_idx)];
-        if (h.raw_lines.empty()) {
-            return unstage ? unstage_file(root, file.path) : stage_file(root, file.path);
-        }
-
-        std::string patch;
-        patch += "--- a/" + file.path + "\n";
-        patch += "+++ b/" + file.path + "\n";
-        patch += h.header + "\n";
-        for (const auto& rl : h.raw_lines) patch += rl + "\n";
-
-        std::string args = unstage
-            ? "apply --cached --reverse --unidiff-zero --whitespace=nowarn -"
-            : "apply --cached --unidiff-zero --whitespace=nowarn -";
-        auto [code, out] = run_git_with_stdin(root, args, patch);
-        if (code == 0) {
-            return {true, (unstage ? "Unstaged hunk #" : "Staged hunk #") + std::to_string(hunk_idx + 1)};
-        }
-        return {false, "Hunk apply failed: " + first_line(out)};
+    static OpResult unstage_file(const std::string& root, const FileChange& f) {
+        // Works before the first commit too; a rename has two index entries to restore
+        std::vector<std::string> args = {"reset", "-q", "--", literal(f.path)};
+        if (!f.old_path.empty()) args.push_back(literal(f.old_path));
+        return finish(write(root, args), "Unstaged " + f.path, "Unstage failed: ");
     }
 
-    // Exact single-line staging & unstaging: builds a minimal valid unified patch
-    // containing only the targeted '+' or '-' line with recomputed hunk line counts.
-    static OpResult stage_line(const std::string& root, const FileChange& file, int diff_line_idx) {
-        if (diff_line_idx < 0 || diff_line_idx >= static_cast<int>(file.lines.size())) {
-            return {false, "Invalid diff line"};
-        }
-        const auto& dl = file.lines[static_cast<size_t>(diff_line_idx)];
-        if (dl.kind != DiffLine::Kind::Add && dl.kind != DiffLine::Kind::Del) {
-            return {false, "Select an added (+) or removed (-) line to stage"};
-        }
-        if (dl.hunk_index < 0 || dl.hunk_index >= static_cast<int>(file.hunks.size())) {
-            return {false, "Line is not in a patchable hunk"};
-        }
-        const auto& h = file.hunks[static_cast<size_t>(dl.hunk_index)];
-        if (dl.raw_in_hunk < 0 || dl.raw_in_hunk >= static_cast<int>(h.raw_lines.size())) {
-            return stage_file(root, file.path);
-        }
-
-        const bool unstage = h.staged;
-        std::vector<std::string> body;
-        int old_cnt = 0;
-        int new_cnt = 0;
-
-        for (int i = 0; i < static_cast<int>(h.raw_lines.size()); ++i) {
-            const std::string& rl = h.raw_lines[static_cast<size_t>(i)];
-            if (rl.empty()) continue;
-            char prefix = rl[0];
-
-            if (prefix == ' ') {
-                body.push_back(rl);
-                ++old_cnt;
-                ++new_cnt;
-            } else if (i == dl.raw_in_hunk) {
-                body.push_back(rl);
-                if (prefix == '+') ++new_cnt;
-                else if (prefix == '-') ++old_cnt;
-            } else if (!unstage) {
-                // Forward staging: Index matches old side (' ' and '-'), omit unselected '+'
-                if (prefix == '-') {
-                    body.push_back(" " + rl.substr(1));
-                    ++old_cnt;
-                    ++new_cnt;
-                }
-            } else {
-                // Reverse unstaging: Index matches new side (' ' and '+'), omit unselected '-'
-                if (prefix == '+') {
-                    body.push_back(" " + rl.substr(1));
-                    ++old_cnt;
-                    ++new_cnt;
-                }
-            }
-        }
-
-        char hdr[96];
-        std::snprintf(hdr, sizeof(hdr), "@@ -%d,%d +%d,%d @@",
-                      h.old_start, old_cnt, h.new_start, new_cnt);
-
-        std::string patch;
-        patch += "--- a/" + file.path + "\n";
-        patch += "+++ b/" + file.path + "\n";
-        patch += std::string(hdr) + "\n";
-        for (const auto& l : body) patch += l + "\n";
-
-        std::string args = unstage
-            ? "apply --cached --reverse --unidiff-zero --whitespace=nowarn -"
-            : "apply --cached --unidiff-zero --whitespace=nowarn -";
-        auto [code, out] = run_git_with_stdin(root, args, patch);
-        if (code == 0) {
-            return {true, unstage ? "Unstaged 1 line" : "Staged 1 line"};
-        }
-        return {false, "Line patch failed: " + first_line(out)};
+    static OpResult stage_hunk(const std::string& root, const FileChange& f, int hunk_idx) {
+        if (hunk_idx < 0 || hunk_idx >= static_cast<int>(f.hunks.size())) return {false, "Invalid hunk"};
+        const Hunk& h = f.hunks[static_cast<size_t>(hunk_idx)];
+        // Adding or removing the file itself, not only its lines
+        if (h.new_file || h.deleted_file || f.is_submodule || f.status == 'T')
+            return h.staged ? unstage_file(root, f) : stage_file(root, f);
+        return apply_to_index(root, f, h, [](int) { return true; },
+            (h.staged ? "Unstaged hunk #" : "Staged hunk #") + std::to_string(hunk_idx + 1));
     }
+
+    static OpResult stage_line(const std::string& root, const FileChange& f, int line_idx) {
+        if (line_idx < 0 || line_idx >= static_cast<int>(f.lines.size())) return {false, "Invalid diff line"};
+        const DiffLine& dl = f.lines[static_cast<size_t>(line_idx)];
+        if (!dl.is_change() || dl.hunk_index < 0) return {false, "Select an added (+) or removed (-) line"};
+        const Hunk& h = f.hunks[static_cast<size_t>(dl.hunk_index)];
+        if (f.is_submodule || f.status == 'T')
+            return {false, "This change can only be staged as a whole file"};
+        const int raw = dl.raw_in_hunk;
+        return apply_to_index(root, f, h, [raw](int i) { return i == raw; },
+                              h.staged ? "Unstaged 1 line" : "Staged 1 line");
+    }
+
+    // ─────────────────── Conflicts ───────────────────
 
     static OpResult resolve_conflict_file(const std::string& root, const ConflictDocument& doc) {
-        std::string full_path = root + "/" + doc.path;
-        if (!doc.write_resolved(full_path)) {
-            return {false, "Resolve all conflict blocks before marking resolved"};
-        }
-        auto [code, out] = run_git_status(root, "add -- " + shell_quote(doc.path));
-        if (code == 0) return {true, "Resolved & staged " + doc.path};
-        return {false, "Failed to stage resolved file: " + first_line(out)};
+        if (!doc.all_resolved()) return {false, "Resolve every conflict in the file first"};
+        const std::string full = root + "/" + doc.path;
+
+        std::string now;
+        ConflictDocument::read_file(full, now);
+        if (now != doc.source) return {false, doc.path + " changed on disk: review it again"};
+
+        if (doc.whole_file()) return resolve_whole_file(root, doc);
+
+        if (!write_file(full, doc.resolved_content())) return {false, "Could not write " + doc.path};
+        return finish(write(root, {"add", "--", literal(doc.path)}), "Resolved & staged " + doc.path,
+                      "Failed to stage resolved file: ");
     }
 
-    static OpResult commit(const std::string& root, const std::string& subject,
-                           const std::string& body) {
+    // ─────────────────── Commit, branches ───────────────────
+
+    static OpResult commit(const std::string& root, const std::string& subject, const std::string& body,
+                           CancelToken* cancel = nullptr) {
         if (trim(subject).empty()) return {false, "Commit message cannot be empty"};
-        std::string args = "commit -m " + shell_quote(subject);
-        if (!trim(body).empty()) args += " -m " + shell_quote(body);
-        auto [code, out] = run_git_status(root, args);
-        if (code == 0) return {true, "Committed: " + subject};
-        return {false, first_line(out).empty() ? "Nothing staged to commit" : first_line(out)};
+        bool merging = read(root, {"rev-parse", "-q", "--verify", "MERGE_HEAD"}).ok();
+        if (!merging && read(root, {"diff", "--cached", "--quiet", "--no-ext-diff"}).code == 0)
+            return {false, "Nothing staged to commit"};
+        std::string msg = subject + "\n";
+        if (!trim(body).empty()) msg += "\n" + body + "\n";
+        auto r = write(root, {"commit", "-F", "-"}, msg, cancel);
+        return finish(r, "Committed: " + subject, "Commit failed: ");
     }
 
     static OpResult checkout_branch(const std::string& root, const std::string& branch) {
-        auto [code, out] = run_git_status(root, "checkout " + shell_quote(branch));
-        if (code == 0) return {true, "Switched to " + branch};
-        return {false, "Checkout failed: " + first_line(out)};
+        // The trailing "--" keeps a file of the same name from being meant
+        return finish(write(root, {"checkout", branch, "--"}), "Switched to " + branch, "Checkout failed: ");
     }
 
-    static std::pair<OpResult, std::string> discard_file_safe(const std::string& root,
-                                                              const std::string& path,
-                                                              char status) {
-        std::string snap_sha = trim(run_git(root, "stash create"));
-        if (status == '?') {
+    // ─────────────────── Discard & undo ───────────────────
+
+    // Saves the file's exact content in the object database before touching it
+    static std::pair<OpResult, std::optional<DiscardRecord>> discard_file(const std::string& root,
+                                                                          const FileChange& f) {
+        using State = DiscardRecord::State;
+        if (f.is_conflicted) return {{false, "Resolve the conflict in this file first"}, {}};
+        if (f.is_submodule) return {{false, "Discard changes inside the submodule itself"}, {}};
+        if (!f.path.empty() && f.path.back() == '/')
+            return {{false, "Nested Git repository: not discarded"}, {}};
+
+        DiscardRecord rec{};
+        rec.path = f.path;
+        auto before = worktree_state(root, f.path, true);
+        if (!before || before->kind == State::Kind::Other)
+            return {{false, "Could not save a copy of " + f.path + ": nothing discarded"}, {}};
+        rec.before = *before;
+
+        if (f.status == '?') {
             std::error_code ec;
-            std::filesystem::remove(root + "/" + path, ec);
-            if (!ec) return {{true, "Removed untracked " + path}, snap_sha};
-            return {{false, "Could not remove " + path}, ""};
+            std::filesystem::remove(root + "/" + f.path, ec);
+            if (ec) return {{false, "Could not remove " + f.path + ": " + ec.message()}, {}};
+        } else {
+            auto r = write(root, {"checkout", "-q", "--", literal(f.path)});
+            if (!r.ok()) return {{false, "Discard failed: " + summarize_error(r.out)}, {}};
         }
-        auto [code, out] = run_git_status(root, "checkout -- " + shell_quote(path));
-        if (code == 0) {
-            return {{true, "Discarded " + path + (snap_sha.empty() ? "" : " (press u to undo)")}, snap_sha};
-        }
-        return {{false, "Discard failed: " + first_line(out)}, ""};
+        if (auto after = worktree_state(root, f.path, false)) rec.after = *after;
+        return {{true, "Discarded " + f.path + " (press u to undo)"}, rec};
     }
 
-    static OpResult apply_undo_snapshot(const std::string& root, const std::string& sha) {
-        if (sha.empty()) return {false, "Nothing to undo"};
-        auto [code, out] = run_git_status(root, "stash apply --quiet " + shell_quote(sha));
-        if (code == 0) return {true, "Restored discarded changes"};
-        return {false, "Undo failed: " + first_line(out)};
+    static OpResult undo_discard(const std::string& root, const DiscardRecord& rec) {
+        using Kind = DiscardRecord::State::Kind;
+        const std::string full = root + "/" + rec.path;
+        auto now = worktree_state(root, rec.path, false);
+        if (!now || !now->same_content(rec.after))
+            return {false, rec.path + " changed since the discard: undo would overwrite it"};
+
+        std::error_code ec;
+        if (rec.before.kind == Kind::Missing) {
+            std::filesystem::remove(full, ec);
+            return ec ? OpResult{false, "Undo failed: " + ec.message()}
+                      : OpResult{true, "Restored deletion of " + rec.path};
+        }
+        auto blob = read(root, {"cat-file", "blob", rec.before.blob});
+        if (!blob.ok()) return {false, "Undo failed: " + summarize_error(blob.err)};
+
+        std::filesystem::create_directories(std::filesystem::path(full).parent_path(), ec);
+        if (rec.before.kind == Kind::Symlink || now->kind == Kind::Symlink) std::filesystem::remove(full, ec);
+        if (rec.before.kind == Kind::Symlink) {
+            std::filesystem::create_symlink(blob.out, full, ec);
+            if (ec) return {false, "Undo failed: " + ec.message()};
+        } else {
+            if (!write_file(full, blob.out)) return {false, "Undo failed: could not write " + rec.path};
+            std::filesystem::permissions(full, rec.before.perms, ec);
+        }
+        return {true, "Restored " + rec.path};
     }
 
-    // Builds an interactive rebase plan for the most recent linear commits (up to max_n)
+    // ─────────────────── Rebase and other multi-step operations ───────────────────
+
+    // Plan for the most recent linear commits (up to max_n)
     static RebasePlan build_rebase_plan(const std::string& root, int max_n = 8) {
         RebasePlan plan{};
-        std::string log_out = run_git(
-            root,
-            "log -n " + std::to_string(max_n) + " --format=%h%x1f%s%x1f%P"
-        );
-        std::istringstream iss(log_out);
-        std::string row;
-        std::string oldest_parent;
-
-        while (std::getline(iss, row)) {
-            std::vector<std::string> p;
-            std::istringstream ps(row);
-            std::string f;
-            while (std::getline(ps, f, '\x1f')) p.push_back(f);
-            if (p.size() < 2) continue;
-
-            std::string parents = (p.size() >= 3) ? trim(p[2]) : "";
-            // Stop before merge commits so rebase stays clean & linear
-            if (parents.find(' ') != std::string::npos) break;
-
-            plan.entries.push_back({p[0], p[1], RebaseAction::Pick});
-            oldest_parent = parents;
-            if (parents.empty()) break; // Reached root commit
+        auto r = read(root, {"log", "-z", "--no-show-signature", "-n", std::to_string(max_n),
+                             "--format=%h%x1f%s%x1f%P%x1f%H", "HEAD", "--"});
+        for (const auto& row : split(r.out, '\0')) {
+            auto p = split(row, '\x1f');
+            if (p.size() < 4) continue;
+            if (plan.head.empty()) plan.head = p[3];
+            // Stop before merge commits so the rebase stays linear
+            if (p[2].find(' ') != std::string::npos) break;
+            // The oldest commit of a shallow clone only looks like a root commit
+            if (p[2].empty() && chomp(read(root, {"rev-parse", "--is-shallow-repository"}).out) == "true") break;
+            plan.entries.push_back({p[0], p[1], RebaseAction::Pick, p[3]});
+            plan.onto_base = p[2];
+            if (p[2].empty()) break; // Root commit
         }
-
-        // Git rebase todo order is oldest -> newest
         std::reverse(plan.entries.begin(), plan.entries.end());
-        if (oldest_parent.empty()) {
-            plan.onto_root = true;
-        } else {
-            plan.onto_root = false;
-            plan.onto_base = oldest_parent;
-        }
+        plan.onto_root = plan.onto_base.empty();
         return plan;
     }
 
-    // Runs Push / Pull / Fetch with live \r/\n progress streaming!
-    static OpResult run_remote_streaming(const std::string& root,
-                                         const std::string& args,
-                                         const std::string& op_name,
-                                         const std::function<void(const std::string&)>& on_progress) {
-        std::string cmd = "git -C " + shell_quote(root) + " " + args + " 2>&1";
-        FILE* pipe = ::popen(cmd.c_str(), "r");
-        if (!pipe) return {false, op_name + " failed: could not spawn git"};
+    static OpResult execute_rebase(const std::string& root, const RebasePlan& plan,
+                                   CancelToken* cancel = nullptr) {
+        if (auto why = plan.problem(); !why.empty()) return {false, why};
+        if (auto cur = in_progress(git_dir(root)); cur != InProgress::None)
+            return {false, std::string("Finish the current ") + in_progress_name(cur) + " first"};
+        // A commit made after the plan was opened would silently vanish from history
+        if (chomp(read(root, {"rev-parse", "HEAD"}).out) != plan.head)
+            return {false, "History changed since the plan was opened: reopen it"};
 
-        std::string last_line;
-        std::string current;
-        int ch = 0;
-        while ((ch = std::fgetc(pipe)) != EOF) {
-            if (ch == '\r' || ch == '\n') {
-                std::string cleaned = trim(current);
-                if (!cleaned.empty()) {
-                    last_line = cleaned;
-                    if (on_progress) on_progress(cleaned);
-                }
-                current.clear();
-            } else {
-                current.push_back(static_cast<char>(ch));
-            }
-        }
-        if (!trim(current).empty()) {
-            last_line = trim(current);
-            if (on_progress) on_progress(last_line);
-        }
-
-        int status = ::pclose(pipe);
-        if (status == 0) {
-            return {true, op_name + " complete" + (last_line.empty() ? "" : ": " + last_line)};
-        }
-        return {false, op_name + " failed: " + (last_line.empty() ? "check remote/upstream" : last_line)};
-    }
-
-private:
-    static std::string shell_quote(const std::string& s) {
-        std::string out = "'";
-        for (char c : s) {
-            if (c == '\'') out += "'\\''";
-            else out += c;
-        }
-        out += "'";
-        return out;
-    }
-
-    static std::string run_git(const std::string& dir, const std::string& args) {
-        std::string cmd = "git -C " + shell_quote(dir) + " " + args + " 2>/dev/null";
-        FILE* pipe = ::popen(cmd.c_str(), "r");
-        if (!pipe) return {};
-        std::string result;
-        char buf[4096];
-        while (size_t n = std::fread(buf, 1, sizeof(buf), pipe)) result.append(buf, n);
-        ::pclose(pipe);
-        return result;
-    }
-
-    static std::pair<int, std::string> run_git_status(const std::string& dir, const std::string& args) {
-        std::string cmd = "git -C " + shell_quote(dir) + " " + args + " 2>&1";
-        FILE* pipe = ::popen(cmd.c_str(), "r");
-        if (!pipe) return {-1, "Failed to spawn git"};
-        std::string result;
-        char buf[4096];
-        while (size_t n = std::fread(buf, 1, sizeof(buf), pipe)) result.append(buf, n);
-        int status = ::pclose(pipe);
-        return {status, result};
-    }
-
-    static std::pair<int, std::string> run_git_with_stdin(const std::string& dir,
-                                                          const std::string& args,
-                                                          const std::string& input) {
-        std::string tmp = "/tmp/gitforge_patch_" + std::to_string(::getpid()) + ".diff";
-        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
-            std::fwrite(input.data(), 1, input.size(), f);
-            std::fclose(f);
-        }
-        auto res = run_git_status(dir, args + " < " + shell_quote(tmp));
         std::error_code ec;
+        std::string tmp = (std::filesystem::temp_directory_path(ec) / "gitforge-todo-XXXXXX").string();
+        int fd = ::mkstemp(tmp.data());
+        if (fd < 0) return {false, "Could not create the rebase plan file"};
+        ::close(fd);
+        if (!write_file(tmp, plan.todo())) {
+            std::filesystem::remove(tmp, ec);
+            return {false, "Could not write the rebase plan file"};
+        }
+
+        ProcOptions opt = with(cancel);
+        opt.merge_stderr = true;
+        opt.env = {{"GIT_SEQUENCE_EDITOR", "cp " + shell_quote(tmp)}};
+        auto r = Process::run({"git", "-c", "rebase.updateRefs=false", "-c", "rebase.rebaseMerges=false",
+                               "-C", root, "rebase", "-i", "--no-autosquash",
+                               plan.onto_root ? "--root" : plan.onto_base}, opt);
         std::filesystem::remove(tmp, ec);
-        return res;
+        if (r.ok()) return {true, "Interactive rebase completed"};
+        return stopped(root, r, "Rebase");
     }
 
-    static std::string trim(std::string s) {
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-        size_t i = 0;
-        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
-        return s.substr(i);
+    static OpResult continue_operation(const std::string& root, CancelToken* cancel = nullptr) {
+        InProgress p = in_progress(git_dir(root));
+        if (p == InProgress::None) return {false, "Nothing to continue"};
+        if (!chomp(read(root, {"ls-files", "-u"}).out).empty())
+            return {false, "Resolve all conflicts first"};
+        std::vector<std::string> args = {in_progress_name(p), "--continue"};
+        if (p == InProgress::Merge) args = {"commit", "--no-edit"};
+        auto r = write(root, args, "", cancel);
+        if (r.ok()) return {true, std::string("Finished ") + in_progress_name(p)};
+        return stopped(root, r, std::string("The ") + in_progress_name(p));
     }
 
-    static std::string first_line(const std::string& s) {
-        auto pos = s.find('\n');
-        return trim(pos == std::string::npos ? s : s.substr(0, pos));
+    static OpResult abort_operation(const std::string& root) {
+        InProgress p = in_progress(git_dir(root));
+        if (p == InProgress::None) return {false, "Nothing to abort"};
+        return finish(write(root, {in_progress_name(p), "--abort"}),
+                      std::string("Aborted ") + in_progress_name(p), "Abort failed: ");
     }
 
-    static void compute_line_pair_highlights(std::vector<DiffLine>& lines, size_t start_idx) {
-        size_t i = start_idx;
-        while (i < lines.size()) {
-            if (lines[i].kind != DiffLine::Kind::Del) { ++i; continue; }
-            size_t del_start = i;
-            while (i < lines.size() && lines[i].kind == DiffLine::Kind::Del) ++i;
-            size_t del_end = i;
-            size_t add_start = i;
-            while (i < lines.size() && lines[i].kind == DiffLine::Kind::Add) ++i;
-            size_t add_end = i;
+    // ─────────────────── Push / Pull / Fetch ───────────────────
 
-            size_t pairs = std::min(del_end - del_start, add_end - add_start);
-            for (size_t p = 0; p < pairs; ++p) {
-                auto [dr, ar] = diff::compute_word_diff(
-                    lines[del_start + p].text, lines[add_start + p].text);
-                lines[del_start + p].word_hl = dr;
-                lines[add_start + p].word_hl = ar;
-            }
-        }
-    }
+    static OpResult run_remote(const std::string& root, RemoteOp op,
+                               const std::function<void(const std::string&)>& on_progress,
+                               CancelToken* cancel = nullptr) {
+        const std::string name = op == RemoteOp::Push ? "Push" : op == RemoteOp::Pull ? "Pull" : "Fetch";
+        auto remotes = split(chomp(read(root, {"remote"}).out), '\n');
+        std::erase(remotes, "");
+        if (remotes.empty()) return {false, name + " failed: this repository has no remote"};
 
-    static void parse_unified_diff(const std::string& raw, FileChange& fc, bool mark_staged) {
-        size_t initial_lines = fc.lines.size();
-        std::istringstream iss(raw);
-        std::string line;
-        int old_ln = 0, new_ln = 0;
-        int cur_hunk = -1;
-
-        while (std::getline(iss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.rfind("diff --git ", 0) == 0 || line.rfind("index ", 0) == 0 ||
-                line.rfind("--- ", 0) == 0 || line.rfind("+++ ", 0) == 0) {
-                cur_hunk = -1;
-                continue;
-            }
-            if (line.rfind("@@", 0) == 0) {
-                cur_hunk = static_cast<int>(fc.hunks.size());
-                int o = 1, n = 1;
-                if (std::sscanf(line.c_str(), "@@ -%d", &o) == 1) old_ln = o;
-                if (auto pos = line.find('+'); pos != std::string::npos) {
-                    if (std::sscanf(line.c_str() + pos, "+%d", &n) == 1) new_ln = n;
+        std::vector<std::string> args;
+        std::string published;
+        if (op == RemoteOp::Fetch) {
+            args = {"fetch", "--all", "--prune", "--progress"};
+        } else if (op == RemoteOp::Pull) {
+            args = {"pull", "--progress"};
+        } else {
+            args = {"push", "--progress"};
+            std::string branch = chomp(read(root, {"symbolic-ref", "-q", "--short", "HEAD"}).out);
+            if (branch.empty()) return {false, "Push failed: check out a branch first"};
+            if (config(root, "branch." + branch + ".merge").empty()) {
+                // First push of a new branch: publish it and remember where it went
+                std::string remote = config(root, "branch." + branch + ".pushRemote");
+                if (remote.empty()) remote = config(root, "remote.pushDefault");
+                if (remote.empty()) remote = config(root, "branch." + branch + ".remote");
+                if (remote.empty()) {
+                    bool origin = std::find(remotes.begin(), remotes.end(), "origin") != remotes.end();
+                    remote = origin ? "origin" : remotes.front();
                 }
-                Hunk h{};
-                h.header = line;
-                h.old_start = o;
-                h.new_start = n;
-                h.staged = mark_staged;
-                fc.hunks.push_back(h);
-                fc.lines.push_back({DiffLine::Kind::HunkHeader, 0, 0, cur_hunk, -1, line, {}});
-            } else if (cur_hunk >= 0) {
-                auto& hk = fc.hunks[static_cast<size_t>(cur_hunk)];
-                int raw_idx = static_cast<int>(hk.raw_lines.size());
-                if (!line.empty() && line[0] == '+') {
-                    fc.lines.push_back({DiffLine::Kind::Add, 0, new_ln++, cur_hunk, raw_idx, line.substr(1), {}});
-                    hk.raw_lines.push_back(line);
-                    fc.additions++;
-                    hk.added++;
-                } else if (!line.empty() && line[0] == '-') {
-                    fc.lines.push_back({DiffLine::Kind::Del, old_ln++, 0, cur_hunk, raw_idx, line.substr(1), {}});
-                    hk.raw_lines.push_back(line);
-                    fc.deletions++;
-                    hk.removed++;
-                } else if (!line.empty() && line[0] == ' ') {
-                    fc.lines.push_back({DiffLine::Kind::Context, old_ln++, new_ln++, cur_hunk, raw_idx, line.substr(1), {}});
-                    hk.raw_lines.push_back(line);
-                } else if (line.rfind("\\ No newline", 0) == 0) {
-                    hk.raw_lines.push_back(line);
-                }
+                args.insert(args.end(), {"-u", remote, "refs/heads/" + branch});
+                published = remote + "/" + branch;
             }
         }
 
-        compute_line_pair_highlights(fc.lines, initial_lines);
-    }
-
-    static void parse_multi_file_diff(const std::string& raw,
-                                      std::vector<FileChange>& files,
-                                      bool mark_staged) {
-        if (raw.empty()) return;
-        std::istringstream iss(raw);
-        std::string line;
-        std::string current_path;
-        std::string current_chunk;
-
-        auto flush = [&]() {
-            if (current_path.empty() || current_chunk.empty()) return;
-            for (auto& fc : files) {
-                if (fc.path == current_path && !fc.is_conflicted) {
-                    parse_unified_diff(current_chunk, fc, mark_staged);
-                    break;
-                }
+        std::string partial, last;
+        ProcOptions opt = with(cancel);
+        opt.merge_stderr = true;
+        auto line_done = [&] {
+            std::string l = trim(strip_ansi(partial));
+            partial.clear();
+            if (l.empty()) return;
+            last = l;
+            if (on_progress) on_progress(l);
+        };
+        opt.on_output = [&](std::string_view chunk) {
+            for (char c : chunk) {
+                if (c == '\r' || c == '\n') line_done();
+                else partial += c;
             }
         };
+        std::vector<std::string> cmd = {"git", "-C", root};
+        append(cmd, args);
+        auto r = Process::run(cmd, opt);
+        line_done();
 
-        while (std::getline(iss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.rfind("diff --git ", 0) == 0) {
-                flush();
-                current_path.clear();
-                current_chunk.clear();
-                if (auto pos = line.find(" b/"); pos != std::string::npos) {
-                    current_path = line.substr(pos + 3);
-                }
-            } else if (!current_path.empty()) {
-                current_chunk += line;
-                current_chunk += '\n';
-            }
+        if (r.ok()) {
+            if (!published.empty()) return {true, "Published to " + published};
+            return {true, name + " complete" + (last.empty() ? "" : ": " + last)};
         }
-        flush();
-    }
-
-    static RepoSnapshot load_live_repo(const std::string& root) {
-        RepoSnapshot snap{};
-        snap.is_live_git = true;
-        snap.repo_path = root;
-        snap.repo_name = std::filesystem::path(root).filename().string();
-
-        // Detect active merge / rebase state
-        snap.in_merge = std::filesystem::exists(root + "/.git/MERGE_HEAD");
-        snap.in_rebase = std::filesystem::exists(root + "/.git/rebase-merge") ||
-                         std::filesystem::exists(root + "/.git/rebase-apply");
-
-        // 1. Single status call gets branch, ahead/behind, unmerged conflicts, tracked & untracked files
-        std::string status_out = run_git(root, "status --porcelain=v2 --branch -uall");
-        bool any_staged = false;
-        bool any_unstaged = false;
-        {
-            std::istringstream ss(status_out);
-            std::string row;
-            while (std::getline(ss, row)) {
-                if (row.empty()) continue;
-                if (row.rfind("# branch.head ", 0) == 0) {
-                    snap.branch = row.substr(14);
-                } else if (row.rfind("# branch.ab ", 0) == 0) {
-                    int a = 0, b = 0;
-                    if (std::sscanf(row.c_str() + 12, "+%d -%d", &a, &b) == 2) {
-                        snap.ahead = a;
-                        snap.behind = b;
-                    }
-                } else if (row[0] == 'u') {
-                    // Porcelain v2 unmerged entry: "u XY sub m1 m2 m3 mW h1 h2 h3 <path>" (10 spaces)
-                    int spaces = 0;
-                    size_t pos = 0;
-                    while (pos < row.size() && spaces < 10) {
-                        if (row[pos] == ' ') ++spaces;
-                        ++pos;
-                    }
-                    if (pos >= row.size()) continue;
-                    std::string path = row.substr(pos);
-
-                    FileChange fc{};
-                    fc.path = path;
-                    fc.status = '!';
-                    fc.is_conflicted = true;
-                    fc.has_unstaged = true;
-                    fc.conflict = ConflictDocument::parse_file(root + "/" + path, path);
-                    snap.files.push_back(std::move(fc));
-                } else if (row[0] == '1' || row[0] == '2') {
-                    if (row.size() < 5) continue;
-                    char x = row[2], y = row[3];
-                    int spaces = 0;
-                    size_t pos = 0;
-                    int target_spaces = (row[0] == '1') ? 8 : 9;
-                    while (pos < row.size() && spaces < target_spaces) {
-                        if (row[pos] == ' ') ++spaces;
-                        ++pos;
-                    }
-                    if (pos >= row.size()) continue;
-                    std::string path = row.substr(pos);
-                    if (row[0] == '2') {
-                        if (auto tab = path.find('\t'); tab != std::string::npos) path = path.substr(0, tab);
-                    }
-
-                    FileChange fc{};
-                    fc.path = path;
-                    fc.has_staged = (x != '.');
-                    fc.has_unstaged = (y != '.');
-                    fc.staged = fc.has_staged && !fc.has_unstaged;
-                    fc.status = (y != '.') ? y : x;
-                    if (fc.has_staged) any_staged = true;
-                    if (fc.has_unstaged) any_unstaged = true;
-                    snap.files.push_back(std::move(fc));
-                } else if (row[0] == '?' && row.size() > 2) {
-                    std::string path = row.substr(2);
-                    FileChange fc{};
-                    fc.path = path;
-                    fc.status = '?';
-                    fc.has_unstaged = true;
-                    if (FILE* f = std::fopen((root + "/" + path).c_str(), "r")) {
-                        Hunk h{"@@ -0,0 +1 @@ (new untracked file)", 0, 1, 0, 0, false, {}};
-                        fc.hunks.push_back(h);
-                        fc.lines.push_back({DiffLine::Kind::HunkHeader, 0, 0, 0, -1, h.header, {}});
-                        char lbuf[1024];
-                        int ln = 1;
-                        while (ln <= 150 && std::fgets(lbuf, sizeof(lbuf), f)) {
-                            std::string s(lbuf);
-                            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-                            fc.lines.push_back({DiffLine::Kind::Add, 0, ln++, 0, -1, s, {}});
-                            fc.additions++;
-                            fc.hunks[0].added++;
-                        }
-                        std::fclose(f);
-                    }
-                    snap.files.push_back(std::move(fc));
-                }
-                if (snap.files.size() >= 80) break;
-            }
-        }
-        if (snap.branch.empty()) snap.branch = "HEAD";
-
-        // 2 & 3. Batch ALL staged diffs in 1 call, and ALL unstaged diffs in 1 call
-        if (any_staged) {
-            parse_multi_file_diff(run_git(root, "diff --cached --no-color"), snap.files, true);
-        }
-        if (any_unstaged) {
-            parse_multi_file_diff(run_git(root, "diff --no-color"), snap.files, false);
-        }
-
-        // 4. Local branches
-        std::string br_out = run_git(
-            root,
-            "for-each-ref --sort=-committerdate refs/heads --format='%(HEAD)%09%(refname:short)%09%(upstream:short)'"
-        );
-        {
-            std::istringstream bs(br_out);
-            std::string brow;
-            while (std::getline(bs, brow)) {
-                std::vector<std::string> p;
-                std::istringstream ps(brow);
-                std::string f;
-                while (std::getline(ps, f, '\t')) p.push_back(f);
-                if (p.size() < 2) continue;
-                BranchInfo bi{};
-                bi.is_current = (p[0] == "*");
-                bi.name = p[1];
-                if (p.size() >= 3) bi.upstream = p[2];
-                snap.branches.push_back(std::move(bi));
-            }
-        }
-
-        // 5. Recent commit history
-        std::string log_out = run_git(
-            root,
-            "log -n 40 --format=%h%x1f%an%x1f%ar%x1f%s%x1f%D%x1f%P"
-        );
-        {
-            std::istringstream ls(log_out);
-            std::string row;
-            while (std::getline(ls, row)) {
-                std::vector<std::string> parts;
-                std::istringstream ps(row);
-                std::string field;
-                while (std::getline(ps, field, '\x1f')) parts.push_back(field);
-                if (parts.size() < 4) continue;
-
-                CommitInfo ci{};
-                ci.hash = parts[0];
-                ci.author = parts[1];
-                ci.when = parts[2];
-                ci.subject = parts[3];
-                if (parts.size() >= 5) ci.refs = parts[4];
-                if (parts.size() >= 6) ci.is_merge = (parts[5].find(' ') != std::string::npos);
-                ci.lane = ci.is_merge ? 1 : 0;
-                snap.commits.push_back(std::move(ci));
-            }
-        }
-
-        return snap;
+        if (cancel && cancel->cancelled()) return {false, name + " stopped"};
+        return stopped(root, r, name);
     }
 
     static RepoSnapshot make_demo_repo() {
@@ -706,7 +498,7 @@ private:
             f.status = 'M';
             f.has_unstaged = true;
             std::string raw =
-                "@@ -18,10 +18,15 @@ class Renderer {\n"
+                "@@ -18,11 +18,17 @@ class Renderer {\n"
                 "     void present(const Canvas& back) {\n"
                 "         const int w = back.width();\n"
                 "         const int h = back.height();\n"
@@ -726,7 +518,8 @@ private:
                 "         }\n"
                 "+        out_ += \"\\x1b[?2026l\";\n"
                 "     }\n";
-            parse_unified_diff(raw, f, false);
+            auto fp = parse_patch("diff --git a/" + f.path + " b/" + f.path + "\n" + raw, false);
+            merge_patch(f, std::move(fp.front()));
             snap.files.push_back(std::move(f));
         }
 
@@ -738,17 +531,17 @@ private:
             f.is_conflicted = true;
             f.has_unstaged = true;
             f.conflict.path = f.path;
-            f.conflict.segments.push_back({false, {"namespace config {", "constexpr int kDefaultSidebarWidth = 30;"}, -1});
+            f.conflict.segments.push_back({false, {"namespace config {\n", "constexpr int kDefaultSidebarWidth = 30;\n"}, -1});
             f.conflict.blocks.push_back({
                 "HEAD (feat/sync-renderer)",
                 "origin/main",
-                {"constexpr int kTargetFps = 120;", "constexpr bool kEnableSyncOutput = true;"},
-                {"constexpr int kTargetFps = 60;"},
-                {"constexpr int kTargetFps = 60;", "constexpr bool kEnableKittyGraphics = true;"},
+                {"constexpr int kTargetFps = 120;\n", "constexpr bool kEnableSyncOutput = true;\n"},
+                {"constexpr int kTargetFps = 60;\n"},
+                {"constexpr int kTargetFps = 60;\n", "constexpr bool kEnableKittyGraphics = true;\n"},
                 ConflictChoice::Unresolved
             });
             f.conflict.segments.push_back({true, {}, 0});
-            f.conflict.segments.push_back({false, {"} // namespace config"}, -1});
+            f.conflict.segments.push_back({false, {"} // namespace config\n"}, -1});
             snap.files.push_back(std::move(f));
         }
 
@@ -764,6 +557,383 @@ private:
         };
 
         return snap;
+    }
+
+    static std::string trim(const std::string& s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return "";
+        return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+    }
+
+    // Picks the line of git output that best says what went wrong
+    static std::string summarize_error(const std::string& raw) {
+        std::vector<std::string> lines;
+        std::string cur;
+        for (char c : strip_ansi(raw) + "\n") {
+            if (c != '\n' && c != '\r') { cur += c; continue; }
+            if (auto t = trim(cur); !t.empty()) lines.push_back(t);
+            cur.clear();
+        }
+        for (std::string_view want : {"! [", "fatal: ", "error: ", "CONFLICT"})
+            for (const auto& l : lines)
+                if (l.rfind(want, 0) == 0) return l;
+        for (const auto& l : lines) if (l.rfind("hint:", 0) != 0) return l;
+        return "git reported no details";
+    }
+
+private:
+    static ProcOptions with(CancelToken* cancel) {
+        ProcOptions o;
+        o.cancel = cancel;
+        return o;
+    }
+
+    static void append(std::vector<std::string>& to, const std::vector<std::string>& more) {
+        to.insert(to.end(), more.begin(), more.end());
+    }
+
+    // Read-only commands never take the index lock, so they cannot disturb other git
+    // processes or wake our own file watcher.
+    static ProcResult read(const std::string& root, const std::vector<std::string>& args,
+                           CancelToken* cancel = nullptr) {
+        std::vector<std::string> cmd = {"git", "--no-optional-locks", "-c", "core.quotepath=false",
+                                        "-c", "status.renames=true", "-C", root};
+        append(cmd, args);
+        return Process::run(cmd, with(cancel));
+    }
+
+    static ProcResult write(const std::string& root, const std::vector<std::string>& args,
+                            const std::string& input = "", CancelToken* cancel = nullptr) {
+        std::vector<std::string> cmd = {"git", "-C", root};
+        append(cmd, args);
+        ProcOptions o = with(cancel);
+        o.input = input;
+        o.merge_stderr = true;
+        return Process::run(cmd, o);
+    }
+
+    // Options that keep the output parseable whatever the user's diff configuration says
+    static std::vector<std::string> diff_flags() {
+        return {"--patch", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "--inter-hunk-context=0",
+                "-M", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"};
+    }
+
+    static OpResult finish(const ProcResult& r, std::string ok_msg, const std::string& fail_prefix) {
+        if (r.ok()) return {true, std::move(ok_msg)};
+        return {false, fail_prefix + summarize_error(r.out)};
+    }
+
+    static OpResult stopped(const std::string& root, const ProcResult& r, const std::string& what) {
+        if (in_progress(git_dir(root)) != InProgress::None)
+            return {false, what + " stopped: resolve and stage, then C to continue or A to abort"};
+        return {false, what + " failed: " + summarize_error(r.out)};
+    }
+
+    static std::string literal(const std::string& path) { return ":(top,literal)" + path; }
+
+    static std::string shell_quote(const std::string& s) {
+        std::string out = "'";
+        for (char c : s) {
+            if (c == '\'') out += "'\\''";
+            else out += c;
+        }
+        return out + "'";
+    }
+
+    static std::string chomp(std::string s) {
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        return s;
+    }
+
+    static std::vector<std::string> split(const std::string& s, char sep) {
+        std::vector<std::string> out;
+        size_t i = 0;
+        while (true) {
+            size_t j = s.find(sep, i);
+            out.push_back(s.substr(i, j == std::string::npos ? j : j - i));
+            if (j == std::string::npos) return out;
+            i = j + 1;
+        }
+    }
+
+    static std::string strip_ansi(const std::string& s) {
+        std::string out;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
+                i += 2;
+                while (i < s.size() && !(s[i] >= 0x40 && s[i] <= 0x7e)) ++i;
+            } else {
+                out += s[i];
+            }
+        }
+        return out;
+    }
+
+    static std::string config(const std::string& root, const std::string& key) {
+        return chomp(read(root, {"config", "--get", key}).out);
+    }
+
+    static std::string git_dir(const std::string& root) {
+        return chomp(read(root, {"rev-parse", "--absolute-git-dir"}).out);
+    }
+
+    static InProgress in_progress(const std::string& dir) {
+        auto has = [&](const char* f) {
+            std::error_code ec;
+            return std::filesystem::exists(dir + "/" + f, ec);
+        };
+        if (has("rebase-merge")) return InProgress::Rebase;
+        if (has("rebase-apply")) return has("rebase-apply/applying") ? InProgress::ApplyMail : InProgress::Rebase;
+        if (has("MERGE_HEAD")) return InProgress::Merge;
+        if (has("CHERRY_PICK_HEAD")) return InProgress::CherryPick;
+        if (has("REVERT_HEAD")) return InProgress::Revert;
+        return InProgress::None;
+    }
+
+    static bool write_file(const std::string& path, const std::string& content) {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        ofs.close();
+        return !ofs.fail();
+    }
+
+    // Describes a working tree path; `store` also saves its content as a git object
+    static std::optional<DiscardRecord::State> worktree_state(const std::string& root,
+                                                              const std::string& path, bool store) {
+        using Kind = DiscardRecord::State::Kind;
+        namespace fs = std::filesystem;
+        DiscardRecord::State s{};
+        std::error_code ec;
+        const std::string full = root + "/" + path;
+        auto st = fs::symlink_status(full, ec);
+        std::string content;
+        if (st.type() == fs::file_type::not_found) return s;
+        if (fs::is_symlink(st)) {
+            s.kind = Kind::Symlink;
+            content = fs::read_symlink(full, ec).string();
+            if (ec) return std::nullopt;
+        } else if (fs::is_regular_file(st)) {
+            s.kind = Kind::File;
+            s.perms = st.permissions();
+            if (!ConflictDocument::read_file(full, content)) return std::nullopt;
+        } else {
+            s.kind = Kind::Other;
+            return s;
+        }
+        std::vector<std::string> args = {"hash-object", "--stdin"};
+        if (store) args.push_back("-w");
+        auto r = write(root, args, content);
+        s.blob = chomp(r.out);
+        if (!r.ok() || s.blob.size() < 40) return std::nullopt;
+        return s;
+    }
+
+    static OpResult resolve_whole_file(const std::string& root, const ConflictDocument& doc) {
+        const std::string lit = literal(doc.path);
+        const std::string fail = "Could not resolve " + doc.path + ": ";
+        if (doc.whole_choice == ConflictChoice::Both) {
+            if (ConflictDocument::has_markers(doc.source))
+                return {false, "Conflict markers are still in " + doc.path};
+            return finish(write(root, {"add", "-A", "--", lit}), "Resolved with the file on disk", fail);
+        }
+        const bool ours = doc.whole_choice == ConflictChoice::Ours;
+        if (!(ours ? doc.ours_exists : doc.theirs_exists))
+            return finish(write(root, {"rm", "-q", "-f", "--", lit}), "Resolved: deleted " + doc.path, fail);
+        auto r = write(root, {"checkout", "-q", ours ? "--ours" : "--theirs", "--", lit});
+        if (r.ok()) r = write(root, {"add", "--", lit});
+        return finish(r, "Resolved & staged " + doc.path, fail);
+    }
+
+    // Stages or unstages part of a hunk by computing the file's new index content directly.
+    // Unlike a hand-made patch this is exact for CRLF files and missing final newlines.
+    static OpResult apply_to_index(const std::string& root, const FileChange& f, const Hunk& h,
+                                   const std::function<bool(int)>& picked, std::string ok_msg) {
+        const OpResult stale{false, f.path + " changed: press r to refresh and try again"};
+        Hunk hunk = h;
+        std::string mode, base;
+
+        auto entry = read(root, {"ls-files", "-s", "-z", "--", literal(f.path)});
+        if (!entry.out.empty()) {
+            auto meta = split(entry.out.substr(0, entry.out.find('\t')), ' ');
+            if (meta.size() != 3 || meta[2] != "0") return stale;
+            mode = meta[0];
+            auto blob = read(root, {"cat-file", "blob", meta[1]});
+            if (!blob.ok()) return {false, "Could not read the staged file: " + summarize_error(blob.err)};
+            base = std::move(blob.out);
+        } else if (f.status == '?') {
+            // Read the file through git's clean filters (line endings, LFS) before staging a line
+            std::error_code ec;
+            auto st = std::filesystem::status(root + "/" + f.path, ec);
+            bool exec = (st.permissions() & std::filesystem::perms::owner_exec) != std::filesystem::perms::none;
+            mode = exec ? "100755" : "100644";
+            auto id = write(root, {"hash-object", "-w", "--", f.path});
+            if (!id.ok()) return {false, "Stage failed: " + summarize_error(id.out)};
+            auto lines = split_lines_keep_eol(read(root, {"cat-file", "blob", chomp(id.out)}).out);
+            if (lines.size() < hunk.raw_lines.size()) return stale;
+            for (size_t i = 0; i < hunk.raw_lines.size(); ++i) {
+                std::string l = lines[i], shown = l, want = hunk.raw_lines[i].text;
+                bool eol = !l.empty() && l.back() == '\n';
+                if (eol) l.pop_back();
+                shown = l;
+                if (!shown.empty() && shown.back() == '\r') shown.pop_back();
+                if (!want.empty() && want.back() == '\r') want.pop_back();
+                if (shown != want) return stale;
+                hunk.raw_lines[i].text = l;
+                hunk.raw_lines[i].eol = eol;
+            }
+        } else if (h.staged && h.deleted_file) {
+            // Bringing back lines of a file whose deletion is staged
+            auto tree = read(root, {"ls-tree", "-z", "HEAD", "--", f.path});
+            mode = tree.out.substr(0, tree.out.find(' '));
+            if (mode.size() != 6) return stale;
+        } else {
+            return stale;
+        }
+
+        auto next = apply_hunk(base, hunk, h.staged, picked);
+        if (!next) return stale;
+
+        ProcResult r;
+        if (next->empty() && h.staged && h.new_file) {
+            r = write(root, {"reset", "-q", "--", literal(f.path)});
+        } else if (next->empty() && !h.staged && h.deleted_file) {
+            r = write(root, {"update-index", "--force-remove", "--", f.path});
+        } else {
+            // "-w --stdin" stores the bytes as they are, without running filters again
+            auto id = write(root, {"hash-object", "-w", "--stdin"}, *next);
+            if (!id.ok()) return {false, "Stage failed: " + summarize_error(id.out)};
+            r = write(root, {"update-index", "--add", "--cacheinfo", mode + "," + chomp(id.out) + "," + f.path});
+        }
+        return finish(r, std::move(ok_msg), "Stage failed: ");
+    }
+
+    static void merge_patch(FileChange& fc, FilePatch&& fp) {
+        const int shift = static_cast<int>(fc.hunks.size());
+        for (auto& l : fp.lines) {
+            if (l.hunk_index >= 0) l.hunk_index += shift;
+            fc.lines.push_back(std::move(l));
+        }
+        for (auto& h : fp.hunks) fc.hunks.push_back(std::move(h));
+        fc.additions += fp.additions;
+        fc.deletions += fp.deletions;
+    }
+
+    // Returns the text after the n-th space (porcelain v2 fields before a path)
+    static std::string after_fields(const std::string& row, int n) {
+        size_t pos = 0;
+        while (n-- > 0) {
+            pos = row.find(' ', pos);
+            if (pos == std::string::npos) return "";
+            ++pos;
+        }
+        return row.substr(pos);
+    }
+
+    static void load_live_repo(const std::string& root, RepoSnapshot& snap, CancelToken* cancel) {
+        snap.is_live_git = true;
+        snap.repo_path = root;
+        snap.repo_name = std::filesystem::path(root).filename().string();
+        snap.git_dir = git_dir(root);
+        snap.common_dir = chomp(read(root, {"rev-parse", "--git-common-dir"}).out);
+        if (!snap.common_dir.empty() && snap.common_dir[0] != '/') snap.common_dir = root + "/" + snap.common_dir;
+        snap.in_progress = in_progress(snap.git_dir);
+
+        auto status = read(root, {"status", "--porcelain=v2", "--branch", "--ahead-behind", "-uall", "-z"}, cancel);
+        if (!status.ok()) {
+            snap.error = summarize_error(status.err);
+            return;
+        }
+        bool any_staged = false, any_unstaged = false;
+        std::string oid;
+        auto rows = split(status.out, '\0');
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const std::string& row = rows[i];
+            if (row.size() < 3) continue;
+            FileChange fc{};
+            if (row.rfind("# branch.oid ", 0) == 0) { oid = row.substr(13); continue; }
+            if (row.rfind("# branch.head ", 0) == 0) { snap.branch = row.substr(14); continue; }
+            if (row.rfind("# branch.ab ", 0) == 0) {
+                std::sscanf(row.c_str() + 12, "+%d -%d", &snap.ahead, &snap.behind);
+                continue;
+            }
+            if (row[0] == 'u') {
+                fc.path = after_fields(row, 10);
+                fc.status = '!';
+                fc.is_conflicted = fc.has_unstaged = true;
+                fc.conflict = ConflictDocument::parse_file(root + "/" + fc.path, fc.path);
+                // DD, AU, UD, UA, DU, AA, UU: which sides still have the file
+                std::string xy = row.substr(2, 2);
+                fc.conflict.ours_exists = !(xy == "DD" || xy == "UA" || xy == "DU");
+                fc.conflict.theirs_exists = !(xy == "DD" || xy == "AU" || xy == "UD");
+            } else if (row[0] == '1' || row[0] == '2') {
+                const char x = row[2], y = row[3];
+                fc.path = after_fields(row, row[0] == '1' ? 8 : 9);
+                if (row[0] == '2' && i + 1 < rows.size()) {
+                    fc.old_path = rows[++i];
+                    if (x == 'C' || y == 'C') fc.old_path.clear(); // The source of a copy is untouched
+                }
+                fc.is_submodule = row.size() > 6 && row[5] == 'S';
+                fc.submodule_commit_changed = fc.is_submodule && row[6] == 'C';
+                fc.has_staged = x != '.';
+                fc.has_unstaged = y != '.';
+                fc.staged = fc.has_staged && !fc.has_unstaged;
+                fc.status = fc.has_unstaged ? y : x;
+                any_staged |= fc.has_staged;
+                any_unstaged |= fc.has_unstaged;
+            } else if (row[0] == '?') {
+                fc.path = row.substr(2);
+                fc.status = '?';
+                fc.has_unstaged = fc.preview_pending = true;
+            } else {
+                continue;
+            }
+            if (!fc.path.empty()) snap.files.push_back(std::move(fc));
+        }
+        if (snap.branch == "(detached)") {
+            snap.detached = true;
+            snap.branch = "detached @ " + oid.substr(0, 7);
+        }
+
+        // All staged diffs in one call and all unstaged diffs in one call
+        std::unordered_map<std::string, size_t> by_path;
+        for (size_t i = 0; i < snap.files.size(); ++i) by_path[snap.files[i].path] = i;
+        auto load_diff = [&](bool staged) {
+            std::vector<std::string> args = {"diff"};
+            if (staged) args.push_back("--cached");
+            append(args, diff_flags());
+            for (auto& fp : parse_patch(read(root, args, cancel).out, staged)) {
+                auto it = by_path.find(fp.path);
+                if (it != by_path.end() && !snap.files[it->second].is_conflicted)
+                    merge_patch(snap.files[it->second], std::move(fp));
+            }
+        };
+        if (any_staged) load_diff(true);
+        if (any_unstaged) load_diff(false);
+        for (auto& f : snap.files) {
+            if (f.lines.empty() && !f.is_conflicted && !f.preview_pending)
+                f.lines.push_back({DiffLine::Kind::Info, 0, 0, -1, -1,
+                    f.is_submodule ? "Submodule has changes inside it" : "No text changes to show", {}, {}});
+        }
+
+        auto refs = read(root, {"for-each-ref", "--sort=-committerdate", "refs/heads",
+            "--format=%(HEAD)%09%(refname:lstrip=2)%09%(upstream:short)"}, cancel);
+        for (const auto& row : split(refs.out, '\n')) {
+            auto p = split(row, '\t');
+            if (p.size() >= 3) snap.branches.push_back({p[1], p[2], p[0] == "*"});
+        }
+
+        auto log = read(root, {"log", "-z", "--no-show-signature", "-n", std::to_string(kHistoryLimit),
+            "--format=%h%x1f%an%x1f%ar%x1f%s%x1f%D%x1f%P%x1f%H", "HEAD", "--"}, cancel);
+        for (const auto& row : split(log.out, '\0')) {
+            auto p = split(row, '\x1f');
+            if (p.size() < 7) continue;
+            CommitInfo ci{};
+            ci.hash = p[0]; ci.author = p[1]; ci.when = p[2]; ci.subject = p[3]; ci.refs = p[4];
+            ci.is_merge = p[5].find(' ') != std::string::npos;
+            ci.lane = ci.is_merge ? 1 : 0;
+            ci.full_hash = p[6];
+            snap.commits.push_back(std::move(ci));
+        }
     }
 };
 

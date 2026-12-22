@@ -1,9 +1,13 @@
 #pragma once
 
-#include <cstdio>
+#include "git/patch.hpp"
+
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
-#include <sstream>
+#include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace git {
@@ -12,14 +16,15 @@ enum class ConflictChoice : uint8_t {
     Unresolved,
     Ours,
     Theirs,
-    Both,
+    Both, // For a whole-file conflict: keep the file as it is on disk
 };
 
 struct ConflictBlock {
     std::string ours_label;
     std::string theirs_label;
+    // Lines keep their exact line endings
     std::vector<std::string> ours_lines;
-    std::vector<std::string> base_lines; // Optional (present when merge.conflictstyle=diff3/zdiff3)
+    std::vector<std::string> base_lines; // Only with merge.conflictStyle=diff3/zdiff3
     std::vector<std::string> theirs_lines;
     ConflictChoice choice = ConflictChoice::Unresolved;
 };
@@ -32,91 +37,133 @@ struct ConflictSegment {
 
 struct ConflictDocument {
     std::string path;
+    std::string source; // File content this document was parsed from
     std::vector<ConflictSegment> segments;
     std::vector<ConflictBlock> blocks;
 
+    // Conflicts without markers (one side deleted the file, binary files, symlinks) are
+    // resolved by choosing a whole version of the file.
+    bool ours_exists = true;
+    bool theirs_exists = true;
+    ConflictChoice whole_choice = ConflictChoice::Unresolved;
+
+    bool whole_file() const { return blocks.empty(); }
+
     int unresolved_count() const {
+        if (whole_file()) return whole_choice == ConflictChoice::Unresolved ? 1 : 0;
         int n = 0;
-        for (const auto& b : blocks) {
-            if (b.choice == ConflictChoice::Unresolved) ++n;
-        }
+        for (const auto& b : blocks) if (b.choice == ConflictChoice::Unresolved) ++n;
         return n;
     }
 
-    bool all_resolved() const { return !blocks.empty() && unresolved_count() == 0; }
+    bool all_resolved() const { return unresolved_count() == 0; }
 
-    // Parses conflict markers (<<<<<<< / ||||||| / ======= / >>>>>>>) from disk
+    int next_unresolved(int from) const {
+        int n = static_cast<int>(blocks.size());
+        for (int i = 1; i <= n; ++i) {
+            int b = (from + i) % n;
+            if (blocks[static_cast<size_t>(b)].choice == ConflictChoice::Unresolved) return b;
+        }
+        return from;
+    }
+
+    // Carries choices over from an earlier parse when the file has not changed since
+    void adopt_choices(const ConflictDocument& prev) {
+        if (prev.path != path || prev.source != source || prev.blocks.size() != blocks.size()) return;
+        for (size_t i = 0; i < blocks.size(); ++i) blocks[i].choice = prev.blocks[i].choice;
+        whole_choice = prev.whole_choice;
+    }
+
+    static bool read_file(const std::string& full_path, std::string& out) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(full_path, ec))) return false;
+        std::ifstream ifs(full_path, std::ios::binary);
+        if (!ifs) return false;
+        out.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        return true;
+    }
+
+    // Git writes exactly seven marker characters, then a space and label or the line end.
+    // Anything else (such as a "==========" heading) is content.
+    static bool is_marker(std::string_view line, char c) {
+        if (line.size() < 7) return false;
+        for (size_t i = 0; i < 7; ++i) if (line[i] != c) return false;
+        return line.size() == 7 || line[7] == ' ' || line[7] == '\n' || line[7] == '\r';
+    }
+
+    static bool has_markers(const std::string& content) {
+        for (const auto& l : split_lines_keep_eol(content))
+            if (is_marker(l, '<') || is_marker(l, '>')) return true;
+        return false;
+    }
+
     static ConflictDocument parse_file(const std::string& full_path, const std::string& rel_path) {
         ConflictDocument doc{};
         doc.path = rel_path;
-
-        std::ifstream ifs(full_path);
-        if (!ifs) return doc;
+        if (!read_file(full_path, doc.source)) return doc;
+        if (doc.source.find('\0') != std::string::npos) return doc;
 
         enum class State { Plain, Ours, Base, Theirs };
         State st = State::Plain;
-        std::vector<std::string> plain_buf;
-        ConflictBlock cur_block{};
+        std::vector<std::string> plain;
+        ConflictBlock cur{};
+        bool malformed = false;
 
-        auto flush_plain = [&]() {
-            if (!plain_buf.empty()) {
-                doc.segments.push_back({false, std::move(plain_buf), -1});
-                plain_buf.clear();
-            }
+        auto label = [](std::string_view line, const char* fallback) {
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.remove_suffix(1);
+            return line.size() > 8 ? std::string(line.substr(8)) : std::string(fallback);
+        };
+        auto flush_plain = [&] {
+            if (!plain.empty()) doc.segments.push_back({false, std::move(plain), -1});
+            plain.clear();
         };
 
-        std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-
-            if (st == State::Plain && line.rfind("<<<<<<<", 0) == 0) {
+        for (auto& line : split_lines_keep_eol(doc.source)) {
+            if (st == State::Plain && is_marker(line, '<')) {
                 flush_plain();
-                cur_block = ConflictBlock{};
-                cur_block.ours_label = line.size() > 8 ? line.substr(8) : "HEAD (Ours)";
+                cur = ConflictBlock{};
+                cur.ours_label = label(line, "Ours");
                 st = State::Ours;
-            } else if (st == State::Ours && line.rfind("|||||||", 0) == 0) {
+            } else if (st == State::Ours && is_marker(line, '|')) {
                 st = State::Base;
-            } else if ((st == State::Ours || st == State::Base) && line.rfind("=======", 0) == 0) {
+            } else if ((st == State::Ours || st == State::Base) && is_marker(line, '=')) {
                 st = State::Theirs;
-            } else if (st == State::Theirs && line.rfind(">>>>>>>", 0) == 0) {
-                cur_block.theirs_label = line.size() > 8 ? line.substr(8) : "Incoming (Theirs)";
-                int idx = static_cast<int>(doc.blocks.size());
-                doc.blocks.push_back(std::move(cur_block));
-                doc.segments.push_back({true, {}, idx});
+            } else if (st == State::Theirs && is_marker(line, '>')) {
+                cur.theirs_label = label(line, "Theirs");
+                doc.segments.push_back({true, {}, static_cast<int>(doc.blocks.size())});
+                doc.blocks.push_back(std::move(cur));
                 st = State::Plain;
+            } else if (st != State::Plain && is_marker(line, '<')) {
+                malformed = true;
+                break;
             } else {
                 switch (st) {
-                    case State::Plain:  plain_buf.push_back(line); break;
-                    case State::Ours:   cur_block.ours_lines.push_back(line); break;
-                    case State::Base:   cur_block.base_lines.push_back(line); break;
-                    case State::Theirs: cur_block.theirs_lines.push_back(line); break;
+                    case State::Plain:  plain.push_back(std::move(line)); break;
+                    case State::Ours:   cur.ours_lines.push_back(std::move(line)); break;
+                    case State::Base:   cur.base_lines.push_back(std::move(line)); break;
+                    case State::Theirs: cur.theirs_lines.push_back(std::move(line)); break;
                 }
             }
         }
         flush_plain();
+        if (malformed || st != State::Plain) {
+            // Half-edited markers: never guess, or part of the file would be lost
+            doc.segments.clear();
+            doc.blocks.clear();
+        }
         return doc;
     }
 
-    // Writes the resolved file back to disk cleanly (only when all blocks are resolved)
-    bool write_resolved(const std::string& full_path) const {
-        if (!all_resolved()) return false;
-        std::ofstream ofs(full_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) return false;
-
+    std::string resolved_content() const {
+        std::string out;
+        auto put = [&](const std::vector<std::string>& ls) { for (const auto& l : ls) out += l; };
         for (const auto& seg : segments) {
-            if (!seg.is_conflict) {
-                for (const auto& l : seg.plain_lines) ofs << l << '\n';
-            } else {
-                const auto& b = blocks[static_cast<size_t>(seg.block_index)];
-                if (b.choice == ConflictChoice::Ours || b.choice == ConflictChoice::Both) {
-                    for (const auto& l : b.ours_lines) ofs << l << '\n';
-                }
-                if (b.choice == ConflictChoice::Theirs || b.choice == ConflictChoice::Both) {
-                    for (const auto& l : b.theirs_lines) ofs << l << '\n';
-                }
-            }
+            if (!seg.is_conflict) { put(seg.plain_lines); continue; }
+            const auto& b = blocks[static_cast<size_t>(seg.block_index)];
+            if (b.choice == ConflictChoice::Ours || b.choice == ConflictChoice::Both) put(b.ours_lines);
+            if (b.choice == ConflictChoice::Theirs || b.choice == ConflictChoice::Both) put(b.theirs_lines);
         }
-        return ofs.good();
+        return out;
     }
 };
 
