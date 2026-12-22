@@ -346,9 +346,9 @@ def branches_list_scrolls_and_mouse_does_not_pin_it(ctx):
     a.keys(ESC); a.wait("Switch branch", gone=True)
     a.keys("b"); a.keys("b37"); a.wait("b37"); a.keys(ENTER); a.wait("Switched to b37")
     assert r.git("branch", "--show-current").strip() == "b37"
-    a.keys("b"); a.keys("\x1b[A"); time.sleep(0.4); a.pump()
-    names = sorted(set(re.findall(r"b\d\d", a.screen())))
-    assert len(names) > 10, names
+    # The app keeps these keys until the new branch is loaded, however long git takes
+    a.keys("b"); a.keys("\x1b[A"); a.wait("Switch branch")
+    a.wait(lambda: len(set(re.findall(r"b\d\d", a.screen()))) > 10)
     a.keys(ESC); a.quit()
 
 
