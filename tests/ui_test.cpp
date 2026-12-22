@@ -138,7 +138,7 @@ TEST("random drawing keeps wide characters whole") {
     std::mt19937 rng(5);
     Canvas c;
     c.resize(12, 3);
-    const char* texts[] = {"a", "\xe6\xbc\xa2", "ab\xe6\xbc\xa2" "c", "\xf0\x9f\x98\x80\xcc\x81", "\t"};
+    const char* texts[] = {"a", "\xe6\xbc\xa2", "ab\xe6\xbc\xa2z", "\xf0\x9f\x98\x80\xcc\x81", "\t"};
     for (int i = 0; i < 20000; ++i) {
         int x = static_cast<int>(rng() % 16) - 2, y = static_cast<int>(rng() % 5) - 1;
         c.set_clip({static_cast<int>(rng() % 4), 0, static_cast<int>(rng() % 12), 3});
