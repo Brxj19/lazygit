@@ -1,12 +1,8 @@
 #pragma once
 
 #include <algorithm>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
+#include <cstdint>
 #include <string>
-#include <unistd.h>
-#include <utility>
 #include <vector>
 
 namespace git {
@@ -42,6 +38,7 @@ struct RebaseEntry {
     std::string hash;
     std::string subject;
     RebaseAction action = RebaseAction::Pick;
+    std::string full_hash = {};
 };
 
 struct RebasePreviewCommit {
@@ -53,6 +50,7 @@ struct RebasePreviewCommit {
 struct RebasePlan {
     std::string onto_base; // Parent hash of oldest commit, or "--root"
     bool onto_root = false;
+    std::string head; // HEAD when the plan was made; the plan is only valid for that commit
     std::vector<RebaseEntry> entries; // Oldest -> Newest (execution order)
 
     // Computes a live preview of the resulting linear commit stack before execution!
@@ -75,78 +73,24 @@ struct RebasePlan {
         return out;
     }
 
-    // Executes the interactive rebase natively using a temporary GIT_SEQUENCE_EDITOR script
-    // and non-interactive GIT_EDITOR=true (so squash commits automatically keep combined messages).
-    static std::pair<bool, std::string> execute(const std::string& root, const RebasePlan& plan) {
-        if (plan.entries.empty()) return {false, "Rebase plan is empty"};
-
-        // First non-dropped commit cannot be squash/fixup
-        for (const auto& e : plan.entries) {
+    // Why this plan cannot run, or an empty string when it can
+    std::string problem() const {
+        if (entries.empty()) return "Rebase plan is empty";
+        for (const auto& e : entries) {
             if (e.action == RebaseAction::Drop) continue;
-            if (e.action == RebaseAction::Squash || e.action == RebaseAction::Fixup) {
-                return {false, "First kept commit cannot be squash or fixup"};
-            }
-            break;
+            if (e.action != RebaseAction::Pick) return "First kept commit cannot be squash or fixup";
+            return "";
         }
+        return onto_root ? "Cannot drop every commit in the repository" : "";
+    }
 
-        const std::string pid = std::to_string(::getpid());
-        const std::string todo_path = "/tmp/gitforge_rebase_todo_" + pid + ".txt";
-        const std::string ed_path   = "/tmp/gitforge_rebase_ed_" + pid + ".sh";
-
-        {
-            std::ofstream tf(todo_path, std::ios::trunc);
-            if (!tf) return {false, "Failed to write rebase todo file"};
-            for (const auto& e : plan.entries) {
-                tf << rebase_action_cmd(e.action) << ' ' << e.hash << ' ' << e.subject << '\n';
-            }
-        }
-        {
-            std::ofstream ef(ed_path, std::ios::trunc);
-            if (!ef) return {false, "Failed to write sequence editor helper"};
-            ef << "#!/bin/sh\ncp '" << todo_path << "' \"$1\"\n";
-        }
-        std::filesystem::permissions(
-            ed_path,
-            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
-                std::filesystem::perms::owner_exec,
-            std::filesystem::perm_options::replace
-        );
-
-        auto sq = [](const std::string& s) {
-            std::string o = "'";
-            for (char c : s) {
-                if (c == '\'') o += "'\\''";
-                else o += c;
-            }
-            o += "'";
-            return o;
-        };
-
-        std::string target = plan.onto_root ? "--root" : sq(plan.onto_base);
-        std::string cmd = "GIT_SEQUENCE_EDITOR=" + sq(ed_path) +
-                          " GIT_EDITOR=true git -C " + sq(root) +
-                          " rebase -i " + target + " 2>&1";
-
-        FILE* pipe = ::popen(cmd.c_str(), "r");
+    std::string todo() const {
         std::string out;
-        if (pipe) {
-            char buf[2048];
-            while (size_t n = std::fread(buf, 1, sizeof(buf), pipe)) out.append(buf, n);
+        for (const auto& e : entries) {
+            out += std::string(rebase_action_cmd(e.action)) + ' ' +
+                   (e.full_hash.empty() ? e.hash : e.full_hash) + ' ' + e.subject + '\n';
         }
-        int status = pipe ? ::pclose(pipe) : -1;
-
-        std::error_code ec;
-        std::filesystem::remove(todo_path, ec);
-        std::filesystem::remove(ed_path, ec);
-
-        if (status == 0) {
-            return {true, "Interactive rebase completed"};
-        }
-        // Extract first meaningful error line
-        auto nl = out.find('\n');
-        std::string msg = (nl == std::string::npos) ? out : out.substr(0, nl);
-        if (msg.empty()) msg = "Rebase stopped (check for conflicts)";
-        return {false, msg};
+        return out;
     }
 };
 
